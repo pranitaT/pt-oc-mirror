@@ -132,20 +132,24 @@ func (suite *TestEnvironmentRelease) setupTestData(t *testing.T) {
 	assert.NoError(t, err)
 	suite.cincinnatiEndpoint = endpoint.Host
 
-	// set up a signature in the working-dir (cached signature)
-	signatureFile, err := os.Open("../../e2e/signatures/signature-1")
-	assert.NoError(t, err)
-	defer signatureFile.Close()
+	// Generate a valid OpenPGP signature for the release digest and write the public key
+	pubKey, signature, err := testutils.CreateReleaseSignature(
+		releaseDigest,
+		"quay.io/openshift-release-dev/ocp-release:4.15.0-x86_64",
+	)
+	assert.NoError(t, err, "should not fail creating release signature")
 
-	err = os.MkdirAll(suite.tempFolder+"/release/m2d/working-dir/signatures/", 0755)
-	assert.NoError(t, err)
-	workingDirLocation, err := os.Create(suite.tempFolder + "/release/m2d/working-dir/signatures/" + strings.TrimPrefix(releaseDigest, "sha256:"))
+	pubKeyPath := filepath.Join(suite.tempFolder, "release-pk.asc")
+	err = os.WriteFile(pubKeyPath, pubKey, 0o600)
+	assert.NoError(t, err, "should not fail writing public key")
+	t.Setenv("OCP_SIGNATURE_VERIFICATION_PK", pubKeyPath)
+
+	err = os.MkdirAll(filepath.Join(suite.tempFolder, "release", "m2d", "working-dir", "signatures"), 0o755)
 	assert.NoError(t, err)
 
-	defer workingDirLocation.Close()
-
-	_, err = io.Copy(workingDirLocation, signatureFile)
-	assert.NoError(t, err)
+	sigFile := filepath.Join(suite.tempFolder, "release", "m2d", "working-dir", "signatures", strings.TrimPrefix(releaseDigest, "sha256:"))
+	err = os.WriteFile(sigFile, signature, 0o600)
+	assert.NoError(t, err, "should not fail writing cached signature")
 
 	graphPrepDir := suite.tempFolder + "/release/m2d/working-dir/graph-preparation"
 

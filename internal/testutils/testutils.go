@@ -3,6 +3,7 @@ package testutils
 
 import (
 	"bytes"
+	"crypto"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,7 +24,17 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
+	//nolint:staticcheck
+	"golang.org/x/crypto/openpgp"
+	//nolint:staticcheck
+	"golang.org/x/crypto/openpgp/armor"
+	//nolint:staticcheck
+	"golang.org/x/crypto/openpgp/packet"
+
+	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 )
 
@@ -81,6 +92,9 @@ func RegistryFromFiles(source string) http.HandlerFunc {
 // LocalMirrorFromFiles copies a local V2 directory to the destintation with the source directory.
 func LocalMirrorFromFiles(source string, destination string) error {
 	err := filepath.Walk(source, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
 		relPath := strings.Replace(path, source, "", 1)
 		if relPath == "" {
 			return nil
@@ -126,7 +140,10 @@ func buildAndPushFakeImage(content map[string][]byte, imgRef string, dir string)
 	if err != nil {
 		return "", err
 	}
-	i, _ := crane.Image(content)
+	i, err := crane.Image(content)
+	if err != nil {
+		return "", err
+	}
 	if err := crane.Push(i, tag.String()); err != nil {
 		return "", err
 	}
@@ -181,7 +198,14 @@ func GenerateFakeImage(content, imgRef string, tempFolder string) (string, error
 	c := map[string][]byte{
 		"/testfile": []byte("test contents " + content),
 	}
-	return buildAndPushFakeImage(c, imgRef, indexFolder)
+	digest, err := buildAndPushFakeImage(c, imgRef, indexFolder)
+	if err != nil {
+		return "", err
+	}
+	if err := pushSignatureImages(imgRef, imgSpec.Domain, imgSpec.PathComponent); err != nil {
+		return "", err
+	}
+	return digest, nil
 }
 
 func ByteArrayFromTemplate(templatePath string, tokens []string) ([]byte, error) {
@@ -267,11 +291,13 @@ func GenerateReleaseAndComponents(toRegistry, tempFolder string, templatePath st
 	contents.Ref3 = toRegistry + "/openshift-release-dev/ocp-v4.0-art-dev@" + digest3
 	relatedImages = append(relatedImages, contents.Ref3)
 
-	digest, err := GenerateFakeRelease(contents, toRegistry+"/openshift-release-dev/ocp-release:4.15.0-x86_64", tempFolder, templatePath)
+	releaseImg := toRegistry + "/openshift-release-dev/ocp-release:4.15.0-x86_64"
+	digest, err := GenerateFakeRelease(contents, releaseImg, tempFolder, templatePath)
 	if err != nil {
 		return "", relatedImages, err
 	}
 	relatedImages = append(relatedImages, toRegistry+"/openshift-release-dev/ocp-release@"+digest)
+
 	return digest, relatedImages, nil
 }
 
@@ -309,7 +335,14 @@ func GenerateFakeRelease(imageRefs releaseContents, releaseImgRef, tempFolder st
 		"/release-manifests/image-references": imageRefsBytes,
 		"/release-manifests/release-metadata": releaseMetaBytes,
 	}
-	return buildAndPushFakeImage(c, releaseImgRef, indexFolder)
+	digest, err := buildAndPushFakeImage(c, releaseImgRef, indexFolder)
+	if err != nil {
+		return "", err
+	}
+	if err := pushSignatureImages(releaseImgRef, imgSpec.Domain, imgSpec.PathComponent); err != nil {
+		return "", err
+	}
+	return digest, nil
 }
 
 type CincinnatiMock struct {
@@ -354,4 +387,162 @@ func (c CincinnatiMock) CincinnatiHandler(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+}
+
+// getAllManifestDigests retrieves all manifest digests from a pushed image.
+//
+// The returned slice always starts with the digest of the referenced manifest:
+//   - single image (OCI manifest or Docker schema 2): only that digest.
+//   - image index / manifest list: that digest followed by the digest of every
+//     child manifest, in index order. An empty index is valid and yields only
+//     the index digest, because it has no children to report.
+//
+// Any other media type (e.g. Docker schema 1, or an unexpected Content-Type
+// sent by the registry) is an error, as it cannot be determined whether child
+// manifests exist. On error the returned slice is always nil: callers never
+// receive a partial list together with a nil error.
+func getAllManifestDigests(imgRef string) ([]string, error) {
+	ref, err := name.ParseReference(imgRef)
+	if err != nil {
+		return nil, fmt.Errorf("parsing image reference %q: %w", imgRef, err)
+	}
+
+	desc, err := remote.Get(ref)
+	if err != nil {
+		return nil, fmt.Errorf("fetching manifest for %q: %w", imgRef, err)
+	}
+
+	digests := []string{desc.Digest.String()}
+
+	if desc.MediaType.IsImage() {
+		return digests, nil
+	}
+
+	if !desc.MediaType.IsIndex() {
+		return nil, fmt.Errorf("unsupported manifest media type %q for %q (digest %s): expected an image or an image index",
+			desc.MediaType, imgRef, desc.Digest)
+	}
+
+	idx, err := desc.ImageIndex()
+	if err != nil {
+		return nil, fmt.Errorf("converting %q (media type %s) to an image index: %w", imgRef, desc.MediaType, err)
+	}
+
+	idxManifest, err := idx.IndexManifest()
+	if err != nil {
+		return nil, fmt.Errorf("parsing index manifest of %q (digest %s, media type %s): %w",
+			imgRef, desc.Digest, desc.MediaType, err)
+	}
+
+	for _, m := range idxManifest.Manifests {
+		digests = append(digests, m.Digest.String())
+	}
+
+	return digests, nil
+}
+
+// pushSignatureImages pushes a signature image for the manifest digest of imgRef
+// and, when imgRef is an index, for the digest of every child manifest.
+func pushSignatureImages(imgRef, registryHost, repository string) error {
+	digests, err := getAllManifestDigests(imgRef)
+	if err != nil {
+		return fmt.Errorf("failed to get manifests for %s: %w", imgRef, err)
+	}
+	for _, d := range digests {
+		if err := pushSignatureImage(d, registryHost, repository); err != nil {
+			return fmt.Errorf("failed to push signature for %s manifest %s: %w", imgRef, d, err)
+		}
+	}
+	return nil
+}
+
+// pushSignatureImage pushes a fake sigstore-style signature image for imgDigest.
+// The signature tag format is: sha256-<digest>.sig
+func pushSignatureImage(imgDigest, registryHost, repository string) error {
+	// Parse the digest to create the signature tag
+	digestStr := strings.TrimPrefix(imgDigest, "sha256:")
+	sigTag := fmt.Sprintf("sha256-%s.sig", digestStr)
+
+	// Create a minimal signature image (just a config layer)
+	sigContent := map[string][]byte{
+		"/signature": []byte("fake signature content for " + imgDigest),
+	}
+
+	// Build the full image reference with signature tag
+	sigImgRef := fmt.Sprintf("%s/%s:%s", registryHost, repository, sigTag)
+
+	tag, err := name.NewTag(sigImgRef)
+	if err != nil {
+		return fmt.Errorf("failed to create signature tag: %w", err)
+	}
+
+	// Create the signature image
+	img, err := crane.Image(sigContent)
+	if err != nil {
+		return fmt.Errorf("failed to create signature image: %w", err)
+	}
+
+	// Convert to OCI manifest format
+	ociImg := mutate.MediaType(img, types.OCIManifestSchema1)
+	ociImg = mutate.ConfigMediaType(ociImg, types.OCIConfigJSON)
+
+	// The signature image is pushed as a single OCI manifest (not an index).
+	// remote.Write uploads it as is; it does not select or assign a platform.
+	// The signature tag is derived from the manifest digest (sha256-<digest>.sig).
+	// Callers push signatures separately for the index and for each child
+	// manifest, using the digests returned by getAllManifestDigests. Child
+	// manifests may correspond to platforms such as linux/ppc64le, as described
+	// by the parent index.
+	if err := remote.Write(tag, ociImg); err != nil {
+		return fmt.Errorf("failed to push signature image: %w", err)
+	}
+
+	return nil
+}
+
+// CreateReleaseSignature creates an ephemeral OpenPGP key pair, signs the release
+// signature payload for the given digest and reference, and returns the armored public key
+// and signature bytes.
+func CreateReleaseSignature(releaseDigest string, dockerRef string) ([]byte, []byte, error) {
+	hashConfig := &packet.Config{DefaultHash: crypto.SHA256}
+	entity, err := openpgp.NewEntity("oc-mirror test signer", "", "test@example.com", hashConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var pubKeyBuf bytes.Buffer
+	armorWriter, err := armor.Encode(&pubKeyBuf, openpgp.PublicKeyType, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := entity.Serialize(armorWriter); err != nil {
+		return nil, nil, err
+	}
+	if err := armorWriter.Close(); err != nil {
+		return nil, nil, err
+	}
+
+	var payload v2alpha1.SignatureContentSchema
+	payload.Critical.Type = "atomic container signature"
+	payload.Critical.Identity.DockerReference = dockerRef
+	payload.Critical.Image.DockerManifestDigest = releaseDigest
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var signedBuf bytes.Buffer
+	signer, err := openpgp.Sign(&signedBuf, entity, nil, hashConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := signer.Write(data); err != nil {
+		return nil, nil, err
+	}
+	if err := signer.Close(); err != nil {
+		return nil, nil, err
+	}
+
+	return pubKeyBuf.Bytes(), signedBuf.Bytes(), nil
 }
