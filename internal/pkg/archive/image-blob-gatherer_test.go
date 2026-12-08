@@ -11,6 +11,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.podman.io/image/v5/manifest"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -338,7 +339,10 @@ func TestImageBlobGatherer_SrcContextError(t *testing.T) {
 
 	gatherer := NewImageBlobGatherer(&opts, clog.New("trace"))
 	_, err := gatherer.GatherBlobs(ctx, consts.DockerProtocol+"localhost/test:latest", nil)
-	assert.Contains(t, err.Error(), "pinging container registry localhost: Get \"http://localhost/v2/\": dial tcp [::1]:80: connect: connection refused")
+	require.Error(t, err)
+	// "localhost" may resolve to either the IPv4 or the IPv6 loopback address
+	// depending on the host's resolver configuration.
+	assert.Regexp(t, `pinging container registry localhost: Get "http://localhost/v2/": dial tcp (127\.0\.0\.1|\[::1\]):80: connect: connection refused`, err.Error())
 }
 
 func TestImageBlobGatherer_ImageSourceError(t *testing.T) {

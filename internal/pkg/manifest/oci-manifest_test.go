@@ -3,6 +3,7 @@ package manifest
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/crane"
@@ -12,6 +13,7 @@ import (
 	"github.com/opencontainers/image-spec/specs-go"
 	specv1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
@@ -197,14 +199,15 @@ func TestExtractOCILayers(t *testing.T) {
 	})
 	t.Run("Testing ExtractOCILayers : should fail", func(t *testing.T) {
 		t.Run("when cannot stat extract destination directory", func(t *testing.T) {
-			// Create a directory we don't have permission to stat
+			// Use a regular file as the destination "directory": stat of a path
+			// beneath it fails with ENOTDIR (not ErrNotExist), regardless of the user.
 			destDir := filepath.Join(t.TempDir(), "invalid-dest")
-			err := os.Mkdir(destDir, 0o600)
-			assert.NoError(t, err)
+			require.NoError(t, os.WriteFile(destDir, []byte("not a directory"), 0o600))
 
-			err = manifest.ExtractOCILayers(&fake.FakeImage{}, destDir, "release-manifests")
-			assert.Error(t, err)
+			err := manifest.ExtractOCILayers(&fake.FakeImage{}, destDir, "release-manifests")
+			require.Error(t, err)
 			assert.Regexp(t, "extract directory: .*", err)
+			assert.ErrorIs(t, err, syscall.ENOTDIR)
 		})
 	})
 }

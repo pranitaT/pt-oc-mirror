@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -140,13 +141,21 @@ func TestOSCreator(t *testing.T) {
 		dir := t.TempDir()
 		defer os.RemoveAll(dir)
 		osc := OSFileCreator{}
-		_, err := osc.Create(dir + "/test.txt")
+		f, err := osc.Create(filepath.Join(dir, "test.txt"))
 		if err != nil {
 			t.Fatalf("should not fail")
 		}
+		if f != nil {
+			f.Close()
+		}
 
-		dir = "/root"
-		_, err = osc.Create(dir + "/test.txt")
+		// A path beneath a regular file can never be created as a file (ENOTDIR),
+		// regardless of the user running the test.
+		blocker := filepath.Join(dir, "blocker")
+		if err := os.WriteFile(blocker, []byte("not a directory"), 0o600); err != nil {
+			t.Fatalf("failed to create blocker file: %v", err)
+		}
+		_, err = osc.Create(filepath.Join(blocker, "test.txt"))
 		if err == nil {
 			t.Fatalf("should fail")
 		}

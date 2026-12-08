@@ -6,9 +6,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 )
@@ -89,12 +91,20 @@ func TestUnArchiver_WorkingDirError(t *testing.T) {
 		t.Fatalf("should not fail")
 	}
 
-	o, err := NewArchiveExtractor(testFolder, filepath.Join("/", "dst"), filepath.Join(testFolder, "dst"))
+	// A path beneath a regular file can never be created as a directory (ENOTDIR),
+	// regardless of the user running the test.
+	blocker := filepath.Join(testFolder, "blocker")
+	require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
+	workingDir := filepath.Join(blocker, "dst")
+
+	o, err := NewArchiveExtractor(testFolder, workingDir, filepath.Join(testFolder, "dst"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = o.Unarchive()
-	assert.Equal(t, "unable to create working dir \"/dst\": mkdir /dst: permission denied", err.Error())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, fmt.Sprintf("unable to create working dir %q", workingDir))
+	assert.ErrorIs(t, err, syscall.ENOTDIR)
 }
 
 func TestUnArchiver_CacheDirError(t *testing.T) {
@@ -109,12 +119,20 @@ func TestUnArchiver_CacheDirError(t *testing.T) {
 		t.Fatalf("should not fail")
 	}
 
-	o, err := NewArchiveExtractor(testFolder, filepath.Join(testFolder, "dst"), filepath.Join("/", "dst"))
+	// A path beneath a regular file can never be created as a directory (ENOTDIR),
+	// regardless of the user running the test.
+	blocker := filepath.Join(testFolder, "blocker")
+	require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
+	cacheDir := filepath.Join(blocker, "dst")
+
+	o, err := NewArchiveExtractor(testFolder, filepath.Join(testFolder, "dst"), cacheDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = o.Unarchive()
-	assert.Equal(t, "unable to create cache dir \"/dst\": mkdir /dst: permission denied", err.Error())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, fmt.Sprintf("unable to create cache dir %q", cacheDir))
+	assert.ErrorIs(t, err, syscall.ENOTDIR)
 }
 
 func prepareFakeTarWorkingDir(tarFile *os.File) error {

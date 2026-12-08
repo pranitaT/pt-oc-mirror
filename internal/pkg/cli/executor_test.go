@@ -1223,7 +1223,11 @@ func TestExecutorCheckRegistryAccess(t *testing.T) {
 		t.Run("cannot resolve registry hostname", func(t *testing.T) {
 			const invalidRegistry = "invalid-registry-url.io"
 			err := ex.checkRegistryAccess(context.TODO(), invalidRegistry)
-			assert.ErrorContains(t, err, "no such host")
+			// The resolver's message is environment dependent ("no such host",
+			// "server misbehaving", ...), so assert on the DNS error type instead.
+			var dnsErr *net.DNSError
+			require.ErrorAs(t, err, &dnsErr)
+			assert.Equal(t, invalidRegistry, dnsErr.Name)
 		})
 		t.Run("registry is not accessible", func(t *testing.T) {
 			const invalidRegistry = "localhost:9999"
