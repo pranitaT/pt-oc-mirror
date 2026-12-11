@@ -30,6 +30,8 @@ type TestEnvironmentRelease struct {
 	cincinnatiServer          *httptest.Server
 	cincinnatiEndpoint        string
 	releaseImageRefs          []string
+	signer                    *testutils.ReleaseSigner
+	signaturePath             string
 }
 
 // before all the tests
@@ -97,6 +99,29 @@ func TestIntegrationRelease(t *testing.T) {
 	suite.runDisk2Mirror(t)
 }
 
+// TestIntegrationReleaseWrongSignatureDigest makes sure the digest check is still enforced: a
+// signature that is valid, but of another digest than the release image, must be rejected.
+func TestIntegrationReleaseWrongSignatureDigest(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	suite := setupReleaseTest(t)
+	defer suite.tearDown()
+
+	suite.writeSignature(t, "sha256:0da6316466d60a3a4535d5fed3589feb0391989982fba59d47d4c729912d6363")
+
+	t.Setenv("OC_MIRROR_CACHE", suite.tempFolder+"/.cacheM2D")
+	t.Setenv("UPDATE_URL_OVERRIDE", "http://"+suite.cincinnatiEndpoint)
+	resultFolder := filepath.Join(suite.tempFolder, "release", m2dSubFolder)
+	assert.NoError(t, os.MkdirAll(resultFolder, 0755))
+
+	ocmirror := NewMirrorCmd(clog.New("trace"))
+	ocmirror.SetArgs([]string{"-c", suite.tempFolder + "/isc.yaml", "--v2", "-p", "56004", "--src-tls-verify=false", "--dest-tls-verify=false", consts.FileProtocol + resultFolder})
+	err := ocmirror.Execute()
+	assert.ErrorContains(t, err, "mismatched digest")
+	assert.NoFileExists(t, filepath.Join(resultFolder, "mirror_000001.tar"))
+}
+
 func TestIntegrationReleaseM2M(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -105,6 +130,15 @@ func TestIntegrationReleaseM2M(t *testing.T) {
 	defer suite.tearDown()
 
 	suite.runMirror2Mirror(t)
+}
+
+// writeSignature caches in the working-dir a valid signature, by the test key, of the given
+// digest as the one of the release image.
+func (suite *TestEnvironmentRelease) writeSignature(t *testing.T, signedDigest string) {
+	signature, err := suite.signer.Sign("quay.io/openshift-release-dev/ocp-release:4.15.0-x86_64", signedDigest)
+	assert.NoError(t, err)
+	assert.NoError(t, os.MkdirAll(filepath.Dir(suite.signaturePath), 0755))
+	assert.NoError(t, os.WriteFile(suite.signaturePath, signature, 0o600))
 }
 
 func (suite *TestEnvironmentRelease) setupTestData(t *testing.T) {
@@ -132,20 +166,21 @@ func (suite *TestEnvironmentRelease) setupTestData(t *testing.T) {
 	assert.NoError(t, err)
 	suite.cincinnatiEndpoint = endpoint.Host
 
-	// set up a signature in the working-dir (cached signature)
-	signatureFile, err := os.Open("../../e2e/signatures/signature-1")
+	// The release image is generated on every run, so its digest changes too. Sign that digest
+	// with a throwaway key, and make oc-mirror trust only that key, so the signature is verified
+	// exactly as for a real release, without a static (and thus stale) signature fixture.
+	signer, err := testutils.NewReleaseSigner()
 	assert.NoError(t, err)
-	defer signatureFile.Close()
+	publicKey, err := signer.PublicKey()
+	assert.NoError(t, err)
+	publicKeyFile := filepath.Join(suite.tempFolder, "release-pk.asc")
+	assert.NoError(t, os.WriteFile(publicKeyFile, publicKey, 0o600))
+	t.Setenv("OCP_SIGNATURE_VERIFICATION_PK", publicKeyFile)
 
-	err = os.MkdirAll(suite.tempFolder+"/release/m2d/working-dir/signatures/", 0755)
-	assert.NoError(t, err)
-	workingDirLocation, err := os.Create(suite.tempFolder + "/release/m2d/working-dir/signatures/" + strings.TrimPrefix(releaseDigest, "sha256:"))
-	assert.NoError(t, err)
-
-	defer workingDirLocation.Close()
-
-	_, err = io.Copy(workingDirLocation, signatureFile)
-	assert.NoError(t, err)
+	// set up the signature in the working-dir (cached signature)
+	suite.signer = signer
+	suite.signaturePath = filepath.Join(suite.tempFolder, "release/m2d/working-dir/signatures", strings.TrimPrefix(releaseDigest, "sha256:"))
+	suite.writeSignature(t, releaseDigest)
 
 	graphPrepDir := suite.tempFolder + "/release/m2d/working-dir/graph-preparation"
 
@@ -172,7 +207,10 @@ func (suite *TestEnvironmentRelease) runMirror2Disk(t *testing.T) {
 	err := os.MkdirAll(resultFolder, 0755)
 	assert.NoError(t, err, "should not fail creating a temp folder for results")
 
-	ocmirror.SetArgs([]string{"-c", suite.tempFolder + "/isc.yaml", "--v2", "-p", "56001", "--src-tls-verify=false", "--dest-tls-verify=false", consts.FileProtocol + resultFolder})
+	// The fake release has no cosign signature, which the archive would otherwise require.
+	// --remove-signatures does not affect the PGP verification of the release, which is the one
+	// this test exercises with a signature of its own.
+	ocmirror.SetArgs([]string{"-c", suite.tempFolder + "/isc.yaml", "--v2", "-p", "56001", "--remove-signatures=true", "--src-tls-verify=false", "--dest-tls-verify=false", consts.FileProtocol + resultFolder})
 	err = ocmirror.Execute()
 	assert.NoError(t, err, "should not fail executing oc-mirror")
 
