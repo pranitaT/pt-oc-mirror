@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"crypto"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +15,17 @@ import (
 
 	"github.com/otiai10/copy"
 
+	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	//nolint:staticcheck
+	"golang.org/x/crypto/openpgp"
+	//nolint:staticcheck
+	"golang.org/x/crypto/openpgp/armor"
+	//nolint:staticcheck
+	"golang.org/x/crypto/openpgp/packet"
 
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/openshift/oc-mirror/v2/internal/testutils"
@@ -132,20 +143,41 @@ func (suite *TestEnvironmentRelease) setupTestData(t *testing.T) {
 	assert.NoError(t, err)
 	suite.cincinnatiEndpoint = endpoint.Host
 
+	// The release digest changes on every run (the release content embeds the random
+	// registry port), so the static signature-1 cannot match it. Sign the digest with
+	// a throwaway key instead, and make oc-mirror trust that key.
+	config := &packet.Config{DefaultHash: crypto.SHA256}
+	entity, err := openpgp.NewEntity("oc-mirror release test", "", "test@example.com", config)
+	require.NoError(t, err)
+
+	var publicKey bytes.Buffer
+	armorWriter, err := armor.Encode(&publicKey, openpgp.PublicKeyType, nil)
+	require.NoError(t, err)
+	require.NoError(t, entity.Serialize(armorWriter))
+	require.NoError(t, armorWriter.Close())
+	publicKeyPath := filepath.Join(suite.tempFolder, "release-signing-key.asc")
+	require.NoError(t, os.WriteFile(publicKeyPath, publicKey.Bytes(), 0o600))
+	t.Setenv("OCP_SIGNATURE_VERIFICATION_PK", publicKeyPath)
+
+	var content v2alpha1.SignatureContentSchema
+	content.Critical.Type = "atomic container signature"
+	content.Critical.Identity.DockerReference = "quay.io/openshift-release-dev/ocp-release:4.15.0-x86_64"
+	content.Critical.Image.DockerManifestDigest = releaseDigest
+	payload, err := json.Marshal(content)
+	require.NoError(t, err)
+
+	var signature bytes.Buffer
+	signer, err := openpgp.Sign(&signature, entity, nil, config)
+	require.NoError(t, err)
+	_, err = signer.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, signer.Close())
+
 	// set up a signature in the working-dir (cached signature)
-	signatureFile, err := os.Open("../../e2e/signatures/signature-1")
-	assert.NoError(t, err)
-	defer signatureFile.Close()
-
-	err = os.MkdirAll(suite.tempFolder+"/release/m2d/working-dir/signatures/", 0755)
-	assert.NoError(t, err)
-	workingDirLocation, err := os.Create(suite.tempFolder + "/release/m2d/working-dir/signatures/" + strings.TrimPrefix(releaseDigest, "sha256:"))
-	assert.NoError(t, err)
-
-	defer workingDirLocation.Close()
-
-	_, err = io.Copy(workingDirLocation, signatureFile)
-	assert.NoError(t, err)
+	sigDir := filepath.Join(suite.tempFolder, "release", "m2d", "working-dir", "signatures")
+	require.NoError(t, os.MkdirAll(sigDir, 0755))
+	sigPath := filepath.Join(sigDir, strings.TrimPrefix(releaseDigest, "sha256:"))
+	require.NoError(t, os.WriteFile(sigPath, signature.Bytes(), 0644))
 
 	graphPrepDir := suite.tempFolder + "/release/m2d/working-dir/graph-preparation"
 
@@ -172,7 +204,8 @@ func (suite *TestEnvironmentRelease) runMirror2Disk(t *testing.T) {
 	err := os.MkdirAll(resultFolder, 0755)
 	assert.NoError(t, err, "should not fail creating a temp folder for results")
 
-	ocmirror.SetArgs([]string{"-c", suite.tempFolder + "/isc.yaml", "--v2", "-p", "56001", "--src-tls-verify=false", "--dest-tls-verify=false", consts.FileProtocol + resultFolder})
+	// The fake release has no cosign signature tags; skip signature gathering so the archive step succeeds.
+	ocmirror.SetArgs([]string{"-c", suite.tempFolder + "/isc.yaml", "--v2", "-p", "56001", "--remove-signatures=true", "--src-tls-verify=false", "--dest-tls-verify=false", consts.FileProtocol + resultFolder})
 	err = ocmirror.Execute()
 	assert.NoError(t, err, "should not fail executing oc-mirror")
 
