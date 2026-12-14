@@ -23,7 +23,9 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 )
 
@@ -120,6 +122,19 @@ func CreateRegistry() *httptest.Server {
 	return s
 }
 
+// pushFakeSignature pushes a fake cosign signature image, tagged sha256-<hex>.sig, for the image
+// with the given digest. oc-mirror looks for it when archiving release images.
+func pushFakeSignature(repo name.Repository, digest v1.Hash) error {
+	sig, err := crane.Image(map[string][]byte{"/signature": []byte("fake signature of " + digest.String())})
+	if err != nil {
+		return err
+	}
+	// containers/image only accepts OCI manifests as sigstore attachments
+	sig = mutate.MediaType(sig, types.OCIManifestSchema1)
+	sig = mutate.ConfigMediaType(sig, types.OCIConfigJSON)
+	return crane.Push(sig, repo.Tag(digest.Algorithm+"-"+digest.Hex+".sig").String())
+}
+
 func buildAndPushFakeImage(content map[string][]byte, imgRef string, dir string) (string, error) {
 	var digest v1.Hash
 	tag, err := name.NewTag(imgRef)
@@ -130,11 +145,14 @@ func buildAndPushFakeImage(content map[string][]byte, imgRef string, dir string)
 	if err := crane.Push(i, tag.String()); err != nil {
 		return "", err
 	}
+	digest, err = i.Digest()
+	if err != nil {
+		return "", err
+	}
+	if err := pushFakeSignature(tag.Context(), digest); err != nil {
+		return "", err
+	}
 	if dir == "" {
-		digest, err = i.Digest()
-		if err != nil {
-			return "", err
-		}
 		return digest.String(), nil
 	}
 	lp, err := layout.Write(dir, empty.Index)

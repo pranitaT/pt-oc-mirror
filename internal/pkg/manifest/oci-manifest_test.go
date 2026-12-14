@@ -197,9 +197,9 @@ func TestExtractOCILayers(t *testing.T) {
 	})
 	t.Run("Testing ExtractOCILayers : should fail", func(t *testing.T) {
 		t.Run("when cannot stat extract destination directory", func(t *testing.T) {
-			// Create a directory we don't have permission to stat
+			// A file as destination makes stat fail with ENOTDIR, even for root
 			destDir := filepath.Join(t.TempDir(), "invalid-dest")
-			err := os.Mkdir(destDir, 0o600)
+			err := os.WriteFile(destDir, []byte{}, 0o600)
 			assert.NoError(t, err)
 
 			err = manifest.ExtractOCILayers(&fake.FakeImage{}, destDir, "release-manifests")
